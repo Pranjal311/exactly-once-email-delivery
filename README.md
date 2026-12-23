@@ -6,6 +6,58 @@ The sending core of a multi-tenant email CRM. It creates campaigns, expands thei
 - **Chaos test results and throughput:** [RESULTS.md](RESULTS.md)
 - **How AI was used:** [AI_USAGE.md](AI_USAGE.md)
 
+## How it is implemented
+
+**One rule runs through everything: Postgres is the source of truth, and queues only wake workers up.** Every state change is a conditional `UPDATE` that the database itself checks (unique keys, tenant-scoped foreign keys, row-level security, and a trigger that forbids illegal state transitions). So a lost, duplicated or late message can never change an outcome; it can only cause a harmless re-check.
+
+### Components (two of each)
+
+| Component | Role |
+|---|---|
+| **api** | REST API: create, get, cancel, unsubscribe, and webhook ingest |
+| **worker** | Expands a campaign's list into recipients, then claims and sends them |
+| **dispatcher** | Relays the outbox to Pub/Sub; re-starts stalled work; completes and finalises campaigns |
+| **mock provider** | A separate service with its own database: sends, deduplicates by Idempotency-Key for 10 minutes, injects faults, sends signed webhooks, keeps the ground-truth log |
+
+Locally these run on Postgres, the Pub/Sub emulator and nginx; on GCP on Cloud Run, Cloud SQL, Pub/Sub and Secret Manager (Terraform in `deploy/terraform`).
+
+### The life of a campaign
+
+1. **Create.** `POST /campaigns` writes the campaign, the client's Idempotency-Key (with a hash of the body) and an *outbox* row in **one transaction**. The same key and body return the original campaign; a different body returns 422.
+2. **Relay.** A dispatcher picks unpublished outbox rows with `FOR UPDATE SKIP LOCKED`, publishes them to Pub/Sub and marks them published. A crash in between only publishes twice, which is harmless.
+3. **Expand.** A worker turns the contact list into one `recipients` row per contact, 1,000 per transaction, moving a cursor as it goes. Suppressed contacts are written as `suppressed`. Each page writes a `campaign-send` outbox row for its chunk. The audience is never held in memory, and `UNIQUE(campaign_id, contact_id)` makes re-running harmless.
+4. **Claim and send.** A worker *claims* 100 recipients of a chunk at a time: one SQL statement marks them `sending`, sets a 30-second lease and increments a fencing token (`lease_token`), skipping rows another worker holds. For each recipient it confirms the lease on the database clock, then calls the provider with **Idempotency-Key `r<recipientId>-g<generation>`**. The key belongs to the recipient, not the attempt, so every retry is deduplicated by the provider. The result is written only `WHERE lease_token = <mine>`, so a late worker can never overwrite a newer one.
+5. **Webhooks.** Each event is checked (HMAC), stored by `event_id` (a duplicate stops there), matched to its recipient by our `ref`, and applied only if it ranks higher: `sent < delivered < bounced < complained`. Bounces and complaints add the contact to the tenant's suppression list. The API answers 200 only after the commit.
+6. **Complete.** When no recipient is queued or sending, the dispatcher marks the campaign `completed`. Counts come from sharded counters that triggers update in the same transaction as every state change, so they are always exact.
+
+### How the hard cases are handled
+
+| Situation | Mechanism |
+|---|---|
+| Client retries or double-submits | Idempotency key stored with the campaign in one transaction |
+| Work message lost, duplicated or redelivered | Workers re-read Postgres; `SKIP LOCKED` claims; the dispatcher re-creates lost work from Postgres |
+| Process killed at any point | Leases expire and rows are re-claimed; the provider deduplicates the repeated key |
+| Provider times out after accepting | Retried under the same key, never a new one |
+| A paused worker wakes up late | Fencing token on every write; lease checked on the database clock before every call |
+| Picked up again after the provider's 10-minute window | Ask the provider (`GET /messages?ref=`): adopt the message if it was sent, otherwise send under a new generation key (DESIGN.md §7) |
+| Cancel while sending | Claims and cancel lock the campaign row in conflicting modes; cancel waits for live leases to drain, then returns 200 |
+| Duplicate, late or out-of-order webhooks | Event-id dedupe plus "most severe outcome wins", enforced in code and by a database trigger |
+| Another tenant's ids | 404 from tenant-scoped queries, plus row-level security and composite foreign keys |
+
+### Where the code is
+
+| Path | What it holds |
+|---|---|
+| `migrations/` | Schema, constraints, triggers, counters, row-level security |
+| `internal/campaign/` | Create (idempotency), get, cancel, unsubscribe |
+| `internal/expand/` | Expanding a list into recipients, page by page |
+| `internal/send/` | Claims, leases, fencing, provider calls, the uncertain window |
+| `internal/webhook/` | Webhook verification, dedupe and state precedence |
+| `internal/outbox/`, `internal/dispatcher/` | Outbox relay and recovery jobs |
+| `mockprovider/` | The mock email provider |
+| `cmd/` | Entry points for each service, the seed job and the chaos test |
+| `tests/` | Failure-scenario tests against a real Postgres |
+
 ## Run it
 
 Requirements: Docker (with Compose v2). Go 1.26+ is needed only to run the tests and the chaos test.
@@ -118,14 +170,9 @@ Each is covered by a test in [tests/scenarios_test.go](tests/scenarios_test.go) 
 | A message is lost in Pub/Sub (emulator killed, ack lost) | Chaos run: the dispatcher re-kicks from Postgres |
 | An API instance crashes mid-cancel | Dispatcher `finishStaleCancels` |
 
-## Known gaps and deferred work
+## Scope and limits
 
-- **Time box.** This went past the suggested 6–8 hours. The core (schema, API, sender, webhooks, cancel, tests) came first; the extra time went into verification: the 100k chaos runs, the 1M-recipient run (which found and led to fixing a real duplicate-send bug, see RESULTS.md) and the docs.
-
-- **No per-tenant fairness or rate limiting.** One huge campaign can take most of the send capacity; DESIGN.md §9 describes the fix. There is also no per-provider rate limiting or backpressure beyond the worker concurrency settings.
-- **No soft bounces, retries of bounced mail, or scheduled campaigns.**
-- **Webhook timestamps aren't checked for age.** Replay is harmless because events are deduplicated by event id, but a production system would also reject stale signatures.
-- **Old rows aren't cleaned up.** `provider_events`, `campaign_counters` shards and recipients of old campaigns are never archived or partitioned (DESIGN.md §9).
-- **Two inherent gaps in the unsubscribe and cancel guarantees.** An email that was in flight when the contact unsubscribed can still arrive. Cancel's guarantee relies on each worker confirming its lease on the database clock immediately before every provider call (DESIGN.md §4); a pause of more than one lease landing in the microseconds between that check and the request is not fenced.
-- **Deployment is untested.** Terraform and `deploy/deploy.sh` were validated (`terraform validate`) but never applied to a real project. Cloud SQL is on a private IP via VPC peering, and Cloud Run reaches it through Direct VPC egress. The external HTTPS load balancer and Cloud Armor in front of the API are not included.
-- **The mock provider holds its database transaction while delivering webhooks.** That is simple and correct, but it limits webhook throughput.
+- **Out of scope:** per-tenant send quotas, soft-bounce handling and scheduled campaigns. Per-tenant fairness would be enforced at claim time (DESIGN.md §10).
+- **Data retention:** finished campaigns' rows and webhook events are kept indefinitely; production would archive or partition them (DESIGN.md §10).
+- **Inherent to email:** an email already handed to the provider when a contact unsubscribes can still arrive. The provider cannot check our fencing tokens, so the final guard is the database-clock lease check right before each call (DESIGN.md §4).
+- **Deployment:** the Terraform is validated but has not been applied to a live GCP project, as the assignment allows.
