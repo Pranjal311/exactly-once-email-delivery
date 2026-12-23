@@ -1,0 +1,95 @@
+# One command: `docker compose up` starts emulators/databases, migrations,
+# seed data, the mock provider and two instances of every component.
+name: emailcamp
+
+x-app: &app
+  build: .
+  image: emailcamp:local
+  restart: on-failure
+  environment: &env
+    LOG_LEVEL: info
+    API_DATABASE_URL: postgres://app_api:app_api@app-db:5432/emailcamp?sslmode=disable
+    SYSTEM_DATABASE_URL: postgres://app_system:app_system@app-db:5432/emailcamp?sslmode=disable
+    PUBSUB_EMULATOR_HOST: pubsub:8085
+    PUBSUB_PROJECT_ID: emailcamp-local
+    PROVIDER_URL: http://lb:8090
+    WEBHOOK_SECRET: local-dev-webhook-secret
+    PROVIDER_REQUEST_TIMEOUT: 2s
+  depends_on: &deps
+    migrate: { condition: service_completed_successfully }
+    pubsub: { condition: service_healthy }
+
+x-provider: &provider
+  image: emailcamp:local
+  restart: on-failure
+  command: ["/app/mockprovider"]
+  environment: &penv
+    PROVIDER_DATABASE_URL: postgres://postgres:postgres@provider-db:5432/provider?sslmode=disable
+    WEBHOOK_URL: http://lb:8080/webhooks/provider
+    WEBHOOK_SECRET: local-dev-webhook-secret
+    DEDUPE_WINDOW: 10m
+    FAULT_ERROR_RATE: "0.02"
+    FAULT_TIMEOUT_RATE: "0.0"
+    FAULT_LATENCY_MS: "20"
+  depends_on:
+    provider-db: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
+
+services:
+  app-db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres, POSTGRES_DB: emailcamp }
+    command: ["postgres", "-c", "max_connections=600", "-c", "shared_buffers=512MB",
+              "-c", "max_wal_size=4GB", "-c", "checkpoint_timeout=15min"]
+    ports: ["5432:5432"]
+    volumes: [app-db:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-d", "emailcamp"], interval: 2s, retries: 30 }
+
+  provider-db:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: postgres, POSTGRES_PASSWORD: postgres, POSTGRES_DB: provider }
+    command: ["postgres", "-c", "max_connections=300", "-c", "shared_buffers=256MB"]
+    ports: ["5433:5432"]
+    volumes: [provider-db:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-d", "provider"], interval: 2s, retries: 30 }
+
+  pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    command: ["gcloud", "beta", "emulators", "pubsub", "start", "--project=emailcamp-local", "--host-port=0.0.0.0:8085"]
+    ports: ["8085:8085"]
+    healthcheck: { test: ["CMD", "curl", "-sf", "http://localhost:8085"], interval: 2s, retries: 60 }
+
+  migrate:
+    image: emailcamp:local
+    build: .
+    command: ["/app/migrate"]
+    environment:
+      MIGRATE_DATABASE_URL: postgres://postgres:postgres@app-db:5432/emailcamp?sslmode=disable
+    depends_on: { app-db: { condition: service_healthy } }
+
+  seed:
+    image: emailcamp:local
+    command: ["/app/seed"]
+    environment:
+      SEED_DATABASE_URL: postgres://postgres:postgres@app-db:5432/emailcamp?sslmode=disable
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  api-1: { <<: *app, command: ["/app/api"], environment: { <<: *env, INSTANCE_ID: api-1 } }
+  api-2: { <<: *app, command: ["/app/api"], environment: { <<: *env, INSTANCE_ID: api-2 } }
+  worker-1: { <<: *app, command: ["/app/worker"], environment: { <<: *env, INSTANCE_ID: worker-1 } }
+  worker-2: { <<: *app, command: ["/app/worker"], environment: { <<: *env, INSTANCE_ID: worker-2 } }
+  dispatcher-1: { <<: *app, command: ["/app/dispatcher"], environment: { <<: *env, INSTANCE_ID: dispatcher-1 } }
+  dispatcher-2: { <<: *app, command: ["/app/dispatcher"], environment: { <<: *env, INSTANCE_ID: dispatcher-2 } }
+  provider-1: { <<: *provider, environment: { <<: *penv, INSTANCE_ID: provider-1 } }
+  provider-2: { <<: *provider, environment: { <<: *penv, INSTANCE_ID: provider-2 } }
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes: ["./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:8080", "8090:8090"]
+    depends_on: [api-1, api-2, provider-1, provider-2]
+    restart: on-failure
+
+volumes:
+  app-db:
+  provider-db:

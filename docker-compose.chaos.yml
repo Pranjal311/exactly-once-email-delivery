@@ -1,0 +1,11 @@
+# Chaos overrides: force duplicate and concurrent delivery of internal work.
+# Workers hand 20% of Pub/Sub deliveries to a second concurrent handler;
+# the outbox relay publishes 20% of messages twice.
+x-chaos: &chaos
+  CHAOS_DUPLICATE_DELIVERY_RATE: "0.2"
+  CHAOS_DUPLICATE_PUBLISH_RATE: "0.2"
+services:
+  worker-1: { environment: *chaos }
+  worker-2: { environment: *chaos }
+  dispatcher-1: { environment: *chaos }
+  dispatcher-2: { environment: *chaos }
